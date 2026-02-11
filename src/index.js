@@ -1,0 +1,374 @@
+#!/usr/bin/env node
+
+import fs from "node:fs/promises";
+import path from "node:path";
+import process from "node:process";
+import readline from "node:readline/promises";
+import { stdin as input, stdout as output } from "node:process";
+import { chromium } from "playwright";
+
+const DEFAULTS = {
+    maxScrolls: 160,
+    scrollDelayMs: 1200,
+    maxIdleRounds: 20,
+    minScrollsBeforeStop: 30,
+    headless: false,
+    waitForLogin: false,
+};
+
+function showHelp() {
+    console.log(`
+Usage:
+  npm run start -- --input <username_or_url> [options]
+
+Required:
+  --input <value>                @username or https://x.com/<username>
+
+Options:
+  --out-dir <path>               Output directory (default: downloads/<username>)
+  --storage-state <path>         Playwright storage state JSON for logged-in session
+  --max-scrolls <n>              Max auto-scroll rounds (default: ${DEFAULTS.maxScrolls})
+  --scroll-delay <ms>            Delay per scroll in ms (default: ${DEFAULTS.scrollDelayMs})
+  --max-idle-rounds <n>          Stop after N no-growth rounds (default: ${DEFAULTS.maxIdleRounds})
+  --min-scrolls <n>              Minimum scroll rounds before idle stop (default: ${DEFAULTS.minScrollsBeforeStop})
+  --headless                     Run browser headless
+  --headed                       Run browser with visible window (default)
+  --wait-for-login               Pause and wait Enter after manual login
+  --help                         Show this help
+`);
+}
+
+function parseArgs(argv) {
+    const args = { ...DEFAULTS };
+    for (let i = 0; i < argv.length; i += 1) {
+        const token = argv[i];
+        const next = argv[i + 1];
+
+        switch (token) {
+            case "--input":
+                args.input = next;
+                i += 1;
+                break;
+            case "--out-dir":
+                args.outDir = next;
+                i += 1;
+                break;
+            case "--storage-state":
+                args.storageState = next;
+                i += 1;
+                break;
+            case "--max-scrolls":
+                args.maxScrolls = Number.parseInt(next, 10);
+                i += 1;
+                break;
+            case "--scroll-delay":
+                args.scrollDelayMs = Number.parseInt(next, 10);
+                i += 1;
+                break;
+            case "--max-idle-rounds":
+                args.maxIdleRounds = Number.parseInt(next, 10);
+                i += 1;
+                break;
+            case "--min-scrolls":
+                args.minScrollsBeforeStop = Number.parseInt(next, 10);
+                i += 1;
+                break;
+            case "--headless":
+                args.headless = true;
+                break;
+            case "--headed":
+                args.headless = false;
+                break;
+            case "--wait-for-login":
+                args.waitForLogin = true;
+                break;
+            case "--help":
+                args.help = true;
+                break;
+            default:
+                if (token.startsWith("-")) {
+                    throw new Error(`Unknown argument: ${token}`);
+                }
+                break;
+        }
+    }
+
+    if (!Number.isFinite(args.maxScrolls) || args.maxScrolls < 10) {
+        throw new Error("--max-scrolls must be >= 10");
+    }
+    if (!Number.isFinite(args.scrollDelayMs) || args.scrollDelayMs < 200) {
+        throw new Error("--scroll-delay must be >= 200");
+    }
+    if (!Number.isFinite(args.maxIdleRounds) || args.maxIdleRounds < 3) {
+        throw new Error("--max-idle-rounds must be >= 3");
+    }
+    if (
+        !Number.isFinite(args.minScrollsBeforeStop) ||
+        args.minScrollsBeforeStop < 1
+    ) {
+        throw new Error("--min-scrolls must be >= 1");
+    }
+
+    return args;
+}
+
+function normalizeUsername(raw) {
+    const value = String(raw || "").trim();
+    if (!value) return "";
+    if (value.startsWith("@")) return value.slice(1);
+
+    if (value.startsWith("http://") || value.startsWith("https://")) {
+        try {
+            const url = new URL(value);
+            const host = url.hostname.toLowerCase();
+            if (
+                host === "x.com" ||
+                host === "www.x.com" ||
+                host === "twitter.com" ||
+                host === "www.twitter.com"
+            ) {
+                const first = url.pathname.split("/").filter(Boolean)[0] || "";
+                return first.replace(/^@/, "");
+            }
+        } catch (_error) {
+            return "";
+        }
+    }
+    return value;
+}
+
+function isValidUsername(username) {
+    return /^[A-Za-z0-9_]{1,15}$/.test(username);
+}
+
+function mediaPageUrl(username) {
+    return `https://x.com/${username}/media`;
+}
+
+function normalizeImageUrl(raw) {
+    try {
+        const url = new URL(raw);
+        if (!url.hostname.endsWith("twimg.com")) return "";
+        if (!url.pathname.includes("/media/")) return "";
+        url.searchParams.set("name", "orig");
+        return url.toString();
+    } catch (_error) {
+        return "";
+    }
+}
+
+function extensionFromUrl(url) {
+    try {
+        const parsed = new URL(url);
+        const format = parsed.searchParams.get("format");
+        if (format && /^[a-zA-Z0-9]{2,8}$/.test(format)) {
+            return `.${format.toLowerCase()}`;
+        }
+
+        const matched = parsed.pathname.match(/\.([a-zA-Z0-9]{2,8})$/);
+        if (matched) {
+            return `.${matched[1].toLowerCase()}`;
+        }
+    } catch (_error) {
+        return "";
+    }
+    return "";
+}
+
+function extensionFromContentType(contentType) {
+    const value = String(contentType || "").toLowerCase();
+    if (value.includes("image/jpeg")) return ".jpg";
+    if (value.includes("image/png")) return ".png";
+    if (value.includes("image/webp")) return ".webp";
+    if (value.includes("image/gif")) return ".gif";
+    if (value.includes("image/avif")) return ".avif";
+    return "";
+}
+
+async function waitForEnter(promptText) {
+    const rl = readline.createInterface({ input, output });
+    try {
+        await rl.question(promptText);
+    } finally {
+        rl.close();
+    }
+}
+
+async function ensureDir(dir) {
+    await fs.mkdir(dir, { recursive: true });
+}
+
+async function collectImages(page, options) {
+    const found = new Set();
+    let idleRounds = 0;
+
+    for (let i = 1; i <= options.maxScrolls; i += 1) {
+        const step = await page.evaluate(() => {
+            const urls = [];
+            const seen = new Set();
+            const nodes = document.querySelectorAll(
+                'a[href*="/photo/"] img, article img[src*="twimg.com/media/"]',
+            );
+
+            for (const img of nodes) {
+                const raw = img.currentSrc || img.src || "";
+                if (!raw) continue;
+                if (seen.has(raw)) continue;
+                seen.add(raw);
+                urls.push(raw);
+            }
+
+            const scroller =
+                document.scrollingElement || document.documentElement;
+            const before = scroller.scrollTop;
+            window.scrollBy(0, Math.round(window.innerHeight * 0.92));
+            const after = scroller.scrollTop;
+            return {
+                rawUrls: urls,
+                domImageCount: nodes.length,
+                before,
+                after,
+                scrollHeight: scroller.scrollHeight,
+                locationHref: location.href,
+            };
+        });
+
+        const beforeCount = found.size;
+        for (const raw of step.rawUrls) {
+            const normalized = normalizeImageUrl(raw);
+            if (normalized) found.add(normalized);
+        }
+        const growth = found.size > beforeCount;
+        idleRounds = growth ? 0 : idleRounds + 1;
+
+        console.log(
+            `[scroll ${i}/${options.maxScrolls}] found=${found.size} growth=${growth} idle=${idleRounds}/${options.maxIdleRounds} domImages=${step.domImageCount} href=${step.locationHref}`,
+        );
+
+        const canStop = i >= options.minScrollsBeforeStop;
+        if (canStop && idleRounds >= options.maxIdleRounds) {
+            console.log(
+                `[scroll] stop: no new images for ${idleRounds} rounds (at scroll=${i})`,
+            );
+            break;
+        }
+
+        await page.waitForTimeout(options.scrollDelayMs);
+    }
+
+    return Array.from(found);
+}
+
+async function downloadImages(context, urls, outDir, username) {
+    let success = 0;
+    let failed = 0;
+    const errors = [];
+
+    for (let i = 0; i < urls.length; i += 1) {
+        const url = urls[i];
+        const index = i + 1;
+        try {
+            const response = await context.request.get(url, { timeout: 30000 });
+            if (!response.ok()) {
+                throw new Error(
+                    `HTTP ${response.status()} ${response.statusText()}`,
+                );
+            }
+
+            const contentType = response.headers()["content-type"] || "";
+            const ext =
+                extensionFromUrl(url) ||
+                extensionFromContentType(contentType) ||
+                ".jpg";
+            const filename = `${String(index).padStart(4, "0")}-${username}${ext}`;
+            const filePath = path.join(outDir, filename);
+            const body = await response.body();
+            await fs.writeFile(filePath, body);
+
+            success += 1;
+            if (index <= 10 || index % 25 === 0 || index === urls.length) {
+                console.log(`[download ${index}/${urls.length}] ok -> ${filename}`);
+            }
+        } catch (error) {
+            failed += 1;
+            const message = `[download ${index}/${urls.length}] failed: ${url} :: ${String(error)}`;
+            errors.push(message);
+            console.error(message);
+        }
+    }
+
+    return { success, failed, errors };
+}
+
+async function main() {
+    const args = parseArgs(process.argv.slice(2));
+    if (args.help) {
+        showHelp();
+        return;
+    }
+
+    const username = normalizeUsername(args.input);
+    if (!isValidUsername(username)) {
+        throw new Error("Invalid --input. Use @username or x.com/<username>");
+    }
+
+    const outDir = path.resolve(
+        process.cwd(),
+        args.outDir || path.join("downloads", username),
+    );
+    await ensureDir(outDir);
+
+    const launchOptions = { headless: args.headless };
+    const browser = await chromium.launch(launchOptions);
+    const contextOptions = {};
+    if (args.storageState) {
+        contextOptions.storageState = path.resolve(process.cwd(), args.storageState);
+    }
+    const context = await browser.newContext(contextOptions);
+    const page = await context.newPage();
+
+    try {
+        const url = mediaPageUrl(username);
+        console.log(`[start] target=${url}`);
+        console.log(`[start] outDir=${outDir}`);
+        console.log(
+            `[start] options=headless:${args.headless}, maxScrolls:${args.maxScrolls}, scrollDelayMs:${args.scrollDelayMs}, maxIdleRounds:${args.maxIdleRounds}, minScrolls:${args.minScrollsBeforeStop}`,
+        );
+
+        await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
+        await page.waitForTimeout(2000);
+
+        if (args.waitForLogin) {
+            await waitForEnter(
+                "\nChrome上でXにログインできたら Enter を押してください > ",
+            );
+        }
+
+        const images = await collectImages(page, args);
+        console.log(`[collect] total images=${images.length}`);
+
+        if (images.length === 0) {
+            console.log("[done] No images found.");
+            return;
+        }
+
+        const result = await downloadImages(context, images, outDir, username);
+        console.log(
+            `[done] success=${result.success}, failed=${result.failed}, outDir=${outDir}`,
+        );
+
+        if (result.failed > 0) {
+            const errorLogPath = path.join(outDir, "_errors.log");
+            await fs.writeFile(errorLogPath, result.errors.join("\n"), "utf8");
+            console.log(`[done] error log -> ${errorLogPath}`);
+        }
+    } finally {
+        await context.close();
+        await browser.close();
+    }
+}
+
+main().catch((error) => {
+    console.error(`[fatal] ${error?.stack || String(error)}`);
+    process.exitCode = 1;
+});

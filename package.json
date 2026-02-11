@@ -1,0 +1,16 @@
+{
+  "name": "twitterno-playwright",
+  "version": "0.1.0",
+  "description": "Playwright-based Twitter/X media image downloader",
+  "type": "module",
+  "bin": {
+    "twitterno-playwright": "src/index.js"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node scripts/save-auth.js"
+  },
+  "dependencies": {
+    "playwright": "^1.51.0"
+  }
+}

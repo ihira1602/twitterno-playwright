@@ -1,0 +1,5 @@
+node_modules/
+downloads/
+tmp/
+playwright/.auth/
+.DS_Store
