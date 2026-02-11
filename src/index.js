@@ -14,6 +14,7 @@ const DEFAULTS = {
     minScrollsBeforeStop: 30,
     headless: false,
     waitForLogin: false,
+    browser: "auto",
 };
 
 function showHelp() {
@@ -31,6 +32,8 @@ Options:
   --scroll-delay <ms>            Delay per scroll in ms (default: ${DEFAULTS.scrollDelayMs})
   --max-idle-rounds <n>          Stop after N no-growth rounds (default: ${DEFAULTS.maxIdleRounds})
   --min-scrolls <n>              Minimum scroll rounds before idle stop (default: ${DEFAULTS.minScrollsBeforeStop})
+  --browser <auto|chromium|chrome>  Browser selection (default: ${DEFAULTS.browser})
+  --executable-path <path>       Browser executable path (highest priority)
   --headless                     Run browser headless
   --headed                       Run browser with visible window (default)
   --wait-for-login               Pause and wait Enter after manual login
@@ -73,6 +76,16 @@ function parseArgs(argv) {
                 args.minScrollsBeforeStop = Number.parseInt(next, 10);
                 i += 1;
                 break;
+            case "--browser":
+                args.browser = String(next || "")
+                    .trim()
+                    .toLowerCase();
+                i += 1;
+                break;
+            case "--executable-path":
+                args.executablePath = next;
+                i += 1;
+                break;
             case "--headless":
                 args.headless = true;
                 break;
@@ -107,6 +120,9 @@ function parseArgs(argv) {
         args.minScrollsBeforeStop < 1
     ) {
         throw new Error("--min-scrolls must be >= 1");
+    }
+    if (!["auto", "chromium", "chrome"].includes(args.browser)) {
+        throw new Error("--browser must be auto, chromium, or chrome");
     }
 
     return args;
@@ -198,6 +214,145 @@ async function ensureDir(dir) {
     await fs.mkdir(dir, { recursive: true });
 }
 
+async function pathExists(filePath) {
+    try {
+        await fs.access(filePath);
+        return true;
+    } catch (_error) {
+        return false;
+    }
+}
+
+async function detectSystemChromeExecutable() {
+    const envCandidates = [process.env.CHROME_PATH, process.env.CHROMIUM_PATH]
+        .filter(Boolean)
+        .map((s) => String(s));
+    const platform = process.platform;
+    let candidates = [];
+
+    if (platform === "linux") {
+        candidates = [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/chromium",
+            "/snap/bin/chromium",
+        ];
+    } else if (platform === "darwin") {
+        candidates = [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ];
+    } else if (platform === "win32") {
+        const pf = process.env["PROGRAMFILES"] || "C:\\Program Files";
+        const pfx86 =
+            process.env["PROGRAMFILES(X86)"] || "C:\\Program Files (x86)";
+        const local = process.env["LOCALAPPDATA"] || "";
+        candidates = [
+            `${pf}\\Google\\Chrome\\Application\\chrome.exe`,
+            `${pfx86}\\Google\\Chrome\\Application\\chrome.exe`,
+            `${local}\\Google\\Chrome\\Application\\chrome.exe`,
+            `${pf}\\Chromium\\Application\\chrome.exe`,
+        ];
+    }
+
+    for (const candidate of [...envCandidates, ...candidates]) {
+        if (candidate && (await pathExists(candidate))) {
+            return candidate;
+        }
+    }
+    return "";
+}
+
+function buildLaunchErrorMessage(tried) {
+    const lines = ["Browser launch failed."];
+    for (const item of tried) {
+        lines.push(`- ${item.label}: ${item.message}`);
+    }
+
+    const joined = tried.map((t) => t.message).join("\n");
+    if (
+        joined.includes("error while loading shared libraries") ||
+        joined.includes("libnspr4.so") ||
+        joined.includes("libnss3.so")
+    ) {
+        lines.push("");
+        lines.push(
+            "Playwright Chromiumの実行に必要な共有ライブラリが不足しています。",
+        );
+        lines.push("対処案:");
+        lines.push("1) sudo npx playwright install-deps chromium");
+        lines.push(
+            "2) もしくはシステムChromeを使う: --browser chrome または --executable-path <chrome path>",
+        );
+    }
+
+    return lines.join("\n");
+}
+
+async function launchBrowserWithFallback(args) {
+    const tried = [];
+    const base = { headless: args.headless };
+
+    const attempt = async (label, options) => {
+        try {
+            const browser = await chromium.launch(options);
+            return { browser, launcherLabel: label };
+        } catch (error) {
+            tried.push({ label, message: String(error) });
+            return null;
+        }
+    };
+
+    if (args.executablePath) {
+        const resolved = path.resolve(process.cwd(), args.executablePath);
+        const result = await attempt(`executable:${resolved}`, {
+            ...base,
+            executablePath: resolved,
+        });
+        if (result) return result;
+    }
+
+    if (args.browser === "chrome") {
+        const detected = await detectSystemChromeExecutable();
+        if (detected) {
+            const result = await attempt(`system-chrome:${detected}`, {
+                ...base,
+                executablePath: detected,
+            });
+            if (result) return result;
+        }
+
+        const channelResult = await attempt("channel:chrome", {
+            ...base,
+            channel: "chrome",
+        });
+        if (channelResult) return channelResult;
+    }
+
+    if (args.browser === "auto") {
+        const detected = await detectSystemChromeExecutable();
+        if (detected) {
+            const result = await attempt(`system-chrome:${detected}`, {
+                ...base,
+                executablePath: detected,
+            });
+            if (result) return result;
+        }
+
+        const channelResult = await attempt("channel:chrome", {
+            ...base,
+            channel: "chrome",
+        });
+        if (channelResult) return channelResult;
+    }
+
+    const chromiumResult = await attempt("playwright-chromium", base);
+    if (chromiumResult) return chromiumResult;
+
+    throw new Error(buildLaunchErrorMessage(tried));
+}
+
 async function collectImages(page, options) {
     const found = new Set();
     let idleRounds = 0;
@@ -287,7 +442,9 @@ async function downloadImages(context, urls, outDir, username) {
 
             success += 1;
             if (index <= 10 || index % 25 === 0 || index === urls.length) {
-                console.log(`[download ${index}/${urls.length}] ok -> ${filename}`);
+                console.log(
+                    `[download ${index}/${urls.length}] ok -> ${filename}`,
+                );
             }
         } catch (error) {
             failed += 1;
@@ -318,11 +475,13 @@ async function main() {
     );
     await ensureDir(outDir);
 
-    const launchOptions = { headless: args.headless };
-    const browser = await chromium.launch(launchOptions);
+    const { browser, launcherLabel } = await launchBrowserWithFallback(args);
     const contextOptions = {};
     if (args.storageState) {
-        contextOptions.storageState = path.resolve(process.cwd(), args.storageState);
+        contextOptions.storageState = path.resolve(
+            process.cwd(),
+            args.storageState,
+        );
     }
     const context = await browser.newContext(contextOptions);
     const page = await context.newPage();
@@ -331,8 +490,9 @@ async function main() {
         const url = mediaPageUrl(username);
         console.log(`[start] target=${url}`);
         console.log(`[start] outDir=${outDir}`);
+        console.log(`[start] launcher=${launcherLabel}`);
         console.log(
-            `[start] options=headless:${args.headless}, maxScrolls:${args.maxScrolls}, scrollDelayMs:${args.scrollDelayMs}, maxIdleRounds:${args.maxIdleRounds}, minScrolls:${args.minScrollsBeforeStop}`,
+            `[start] options=headless:${args.headless}, browser:${args.browser}, maxScrolls:${args.maxScrolls}, scrollDelayMs:${args.scrollDelayMs}, maxIdleRounds:${args.maxIdleRounds}, minScrolls:${args.minScrollsBeforeStop}`,
         );
 
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });

@@ -31,6 +31,7 @@ npm run login -- --state playwright/.auth/x-login.json
 npm run start -- \
   --input https://x.com/jack \
   --storage-state playwright/.auth/x-login.json \
+  --browser auto \
   --max-scrolls 200 \
   --scroll-delay 1200
 ```
@@ -42,6 +43,8 @@ npm run start -- \
 - `--scroll-delay`: スクロール間隔(ms)
 - `--max-idle-rounds`: 新規なし停止の連続回数
 - `--min-scrolls`: 停止判定を始める最小スクロール回数
+- `--browser`: `auto | chromium | chrome`（デフォルト `auto`）
+- `--executable-path`: ブラウザ実行ファイルを明示指定
 - `--headless` / `--headed`: ブラウザ表示の有無
 - `--wait-for-login`: 起動後、Enter待ちで手動ログイン可能
 
@@ -52,3 +55,11 @@ npm run start -- \
 ## Notes
 - 対象は `https://x.com/<username>/media` 上で見える画像です。
 - 利用規約・著作権・プライバシーを守って利用してください。
+
+## Troubleshooting
+- `libnspr4.so` など共有ライブラリ不足エラー:
+```bash
+sudo npx playwright install-deps chromium
+```
+- それでも起動しない場合:
+`--browser chrome` または `--executable-path /path/to/chrome` を指定
