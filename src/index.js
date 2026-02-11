@@ -34,6 +34,7 @@ Options:
   --min-scrolls <n>              Minimum scroll rounds before idle stop (default: ${DEFAULTS.minScrollsBeforeStop})
   --browser <auto|chromium|chrome>  Browser selection (default: ${DEFAULTS.browser})
   --executable-path <path>       Browser executable path (highest priority)
+  --cdp-url <url>                Connect to an already running Chrome via CDP
   --headless                     Run browser headless
   --headed                       Run browser with visible window (default)
   --wait-for-login               Pause and wait Enter after manual login
@@ -86,6 +87,10 @@ function parseArgs(argv) {
                 args.executablePath = next;
                 i += 1;
                 break;
+            case "--cdp-url":
+                args.cdpUrl = next;
+                i += 1;
+                break;
             case "--headless":
                 args.headless = true;
                 break;
@@ -123,6 +128,16 @@ function parseArgs(argv) {
     }
     if (!["auto", "chromium", "chrome"].includes(args.browser)) {
         throw new Error("--browser must be auto, chromium, or chrome");
+    }
+    if (args.cdpUrl) {
+        try {
+            const u = new URL(args.cdpUrl);
+            if (!["http:", "https:", "ws:", "wss:"].includes(u.protocol)) {
+                throw new Error("invalid protocol");
+            }
+        } catch (_error) {
+            throw new Error("--cdp-url must be a valid URL");
+        }
     }
 
     return args;
@@ -353,6 +368,42 @@ async function launchBrowserWithFallback(args) {
     throw new Error(buildLaunchErrorMessage(tried));
 }
 
+async function createAutomationSession(args) {
+    if (args.cdpUrl) {
+        const browser = await chromium.connectOverCDP(args.cdpUrl);
+        let context = browser.contexts()[0];
+        if (!context) {
+            context = await browser.newContext();
+        }
+        const page = await context.newPage();
+        return {
+            browser,
+            context,
+            page,
+            launcherLabel: `cdp:${args.cdpUrl}`,
+            externalConnection: true,
+        };
+    }
+
+    const { browser, launcherLabel } = await launchBrowserWithFallback(args);
+    const contextOptions = {};
+    if (args.storageState) {
+        contextOptions.storageState = path.resolve(
+            process.cwd(),
+            args.storageState,
+        );
+    }
+    const context = await browser.newContext(contextOptions);
+    const page = await context.newPage();
+    return {
+        browser,
+        context,
+        page,
+        launcherLabel,
+        externalConnection: false,
+    };
+}
+
 async function collectImages(page, options) {
     const found = new Set();
     let idleRounds = 0;
@@ -475,24 +526,21 @@ async function main() {
     );
     await ensureDir(outDir);
 
-    const { browser, launcherLabel } = await launchBrowserWithFallback(args);
-    const contextOptions = {};
-    if (args.storageState) {
-        contextOptions.storageState = path.resolve(
-            process.cwd(),
-            args.storageState,
-        );
-    }
-    const context = await browser.newContext(contextOptions);
-    const page = await context.newPage();
+    const { browser, context, page, launcherLabel, externalConnection } =
+        await createAutomationSession(args);
 
     try {
         const url = mediaPageUrl(username);
         console.log(`[start] target=${url}`);
         console.log(`[start] outDir=${outDir}`);
         console.log(`[start] launcher=${launcherLabel}`);
+        if (args.cdpUrl && args.storageState) {
+            console.log(
+                "[start] note: --cdp-url mode ignores --storage-state (uses live Chrome session).",
+            );
+        }
         console.log(
-            `[start] options=headless:${args.headless}, browser:${args.browser}, maxScrolls:${args.maxScrolls}, scrollDelayMs:${args.scrollDelayMs}, maxIdleRounds:${args.maxIdleRounds}, minScrolls:${args.minScrollsBeforeStop}`,
+            `[start] options=headless:${args.headless}, browser:${args.browser}, cdp:${Boolean(args.cdpUrl)}, maxScrolls:${args.maxScrolls}, scrollDelayMs:${args.scrollDelayMs}, maxIdleRounds:${args.maxIdleRounds}, minScrolls:${args.minScrollsBeforeStop}`,
         );
 
         await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60000 });
@@ -523,8 +571,15 @@ async function main() {
             console.log(`[done] error log -> ${errorLogPath}`);
         }
     } finally {
-        await context.close();
-        await browser.close();
+        if (!externalConnection) {
+            await context.close();
+            await browser.close();
+        } else {
+            await page.close().catch(() => {});
+            console.log(
+                "[done] CDP mode: Chrome is left running. Close it manually if needed.",
+            );
+        }
     }
 }
 

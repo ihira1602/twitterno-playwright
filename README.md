@@ -45,6 +45,7 @@ npm run start -- \
 - `--min-scrolls`: 停止判定を始める最小スクロール回数
 - `--browser`: `auto | chromium | chrome`（デフォルト `auto`）
 - `--executable-path`: ブラウザ実行ファイルを明示指定
+- `--cdp-url`: 起動済みChromeにCDP接続して既存ログイン状態を使う
 - `--headless` / `--headed`: ブラウザ表示の有無
 - `--wait-for-login`: 起動後、Enter待ちで手動ログイン可能
 
@@ -63,3 +64,13 @@ sudo npx playwright install-deps chromium
 ```
 - それでも起動しない場合:
 `--browser chrome` または `--executable-path /path/to/chrome` を指定
+
+- 普段使いのChromeセッションを使いたい場合（Linux例）:
+```bash
+# いったんChromeを完全終了してから
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.config/google-chrome" --profile-directory=Default
+```
+別ターミナルで:
+```bash
+npm run start -- --input https://x.com/<username> --cdp-url http://127.0.0.1:9222
+```
